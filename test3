@@ -1,0 +1,27 @@
+$name = "JAVA_TOOL_OPTIONS"
+$newOption = "-Dlog4j2.formatMsgNoLookups=true"
+
+$current = [Environment]::GetEnvironmentVariable(
+    $name, "Machine"
+)
+
+if ([string]::IsNullOrWhiteSpace($current)) {
+    $updated = $newOption
+}
+elseif ($current -match '(?i)(^|\s)-Dlog4j2\.formatMsgNoLookups=') {
+    Write-Host "Параметр уже существует:"
+    Write-Host $current
+    return
+}
+else {
+    $updated = "$current $newOption"
+}
+
+[Environment]::SetEnvironmentVariable(
+    $name,
+    $updated,
+    "Machine"
+)
+
+Write-Host "Новое значение JAVA_TOOL_OPTIONS:"
+[Environment]::GetEnvironmentVariable($name, "Machine")

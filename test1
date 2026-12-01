@@ -1,0 +1,200 @@
+
+#requires -Version 5.1
+#requires -RunAsAdministrator
+
+param(
+    [switch]$Apply
+)
+
+$ErrorActionPreference = "Continue"
+
+$ReportDir = "C:\Temp\Log4jAudit"
+$TargetClass = "org/apache/logging/log4j/core/lookup/JndiLookup.class"
+
+New-Item -ItemType Directory -Path $ReportDir -Force | Out-Null
+
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$Results = New-Object System.Collections.Generic.List[object]
+
+function Test-JarClass {
+    param([string]$Path)
+
+    $archive = $null
+
+    try {
+        $archive = [System.IO.Compression.ZipFile]::OpenRead($Path)
+
+        $entry = $archive.GetEntry($TargetClass)
+
+        $signed = @(
+            $archive.Entries | Where-Object {
+                $_.FullName -match '(?i)^META-INF/([^/]+\.(SF|RSA|DSA|EC)|SIG-[^/]+)$'
+            }
+        ).Count -gt 0
+
+        return [PSCustomObject]@{
+            Found  = ($null -ne $entry)
+            Signed = $signed
+        }
+    }
+    finally {
+        if ($null -ne $archive) {
+            $archive.Dispose()
+        }
+    }
+}
+
+function Remove-JarClass {
+    param([string]$Path)
+
+    $backup = "$Path.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+    $temp = "$Path.tmp-$([guid]::NewGuid().ToString('N'))"
+
+    try {
+        # Preserve original JAR
+        Copy-Item -LiteralPath $Path -Destination $backup -ErrorAction Stop
+
+        # Work on temporary copy
+        Copy-Item -LiteralPath $Path -Destination $temp -ErrorAction Stop
+
+        $archive = [System.IO.Compression.ZipFile]::Open(
+            $temp,
+            [System.IO.Compression.ZipArchiveMode]::Update
+        )
+
+        try {
+            $entry = $archive.GetEntry($TargetClass)
+
+            if ($null -eq $entry) {
+                throw "JndiLookup.class not found in temporary archive"
+            }
+
+            $entry.Delete()
+        }
+        finally {
+            $archive.Dispose()
+        }
+
+        # Verify the modified archive
+        $check = Test-JarClass -Path $temp
+
+        if ($check.Found) {
+            throw "Verification failed: class still exists"
+        }
+
+        # Replace original with modified archive
+        [System.IO.File]::Replace($temp, $Path, $null)
+
+        # Final verification
+        $finalCheck = Test-JarClass -Path $Path
+
+        if ($finalCheck.Found) {
+            throw "Final verification failed"
+        }
+
+        return [PSCustomObject]@{
+            Status = "REMOVED"
+            Backup = $backup
+            Error  = ""
+        }
+    }
+    catch {
+        if (Test-Path $temp) {
+            Remove-Item $temp -Force -ErrorAction SilentlyContinue
+        }
+
+        return [PSCustomObject]@{
+            Status = "ERROR"
+            Backup = $backup
+            Error  = $_.Exception.Message
+        }
+    }
+}
+
+Write-Host "Apache Log4j JndiLookup audit" -ForegroundColor Cyan
+
+if ($Apply) {
+    Write-Host "MODE: APPLY - modifications enabled" -ForegroundColor Yellow
+}
+else {
+    Write-Host "MODE: SCAN ONLY - no modifications" -ForegroundColor Green
+}
+
+$Drives = Get-CimInstance Win32_LogicalDisk |
+    Where-Object { $_.DriveType -eq 3 }
+
+foreach ($drive in $Drives) {
+
+    Write-Host "Scanning $($drive.DeviceID)..." -ForegroundColor Cyan
+
+    Get-ChildItem -LiteralPath "$($drive.DeviceID)\" `
+        -Filter "*.jar" -File -Recurse -Force `
+        -ErrorAction SilentlyContinue |
+        ForEach-Object {
+
+            $file = $_
+
+            try {
+                $check = Test-JarClass -Path $file.FullName
+
+                if (-not $check.Found) {
+                    return
+                }
+
+                Write-Host "FOUND: $($file.FullName)" -ForegroundColor Yellow
+
+                $status = "WOULD_REMOVE"
+                $backup = ""
+                $errorMessage = ""
+
+                if ($check.Signed) {
+                    $status = "SKIPPED_SIGNED_JAR"
+                    $errorMessage = "JAR contains signature metadata; vendor rebuild/resigning required"
+                }
+                elseif ($Apply) {
+                    $result = Remove-JarClass -Path $file.FullName
+
+                    $status = $result.Status
+                    $backup = $result.Backup
+                    $errorMessage = $result.Error
+                }
+
+                $Results.Add([PSCustomObject]@{
+                    File = $file.FullName
+                    Version = $file.Name
+                    Class = $TargetClass
+                    Signed = $check.Signed
+                    Status = $status
+                    Backup = $backup
+                    Error = $errorMessage
+                })
+            }
+            catch {
+                $Results.Add([PSCustomObject]@{
+                    File = $file.FullName
+                    Version = $file.Name
+                    Class = $TargetClass
+                    Signed = $false
+                    Status = "ERROR"
+                    Backup = ""
+                    Error = $_.Exception.Message
+                })
+            }
+        }
+}
+
+$ReportPath = "$ReportDir\JndiLookup-Removal.csv"
+
+$Results |
+    Export-Csv $ReportPath -NoTypeInformation -Encoding UTF8
+
+Write-Host ""
+Write-Host "========== SUMMARY ==========" -ForegroundColor Cyan
+
+$Results | Group-Object Status |
+    Select-Object Name, Count |
+    Format-Table -AutoSize
+
+Write-Host "Report: $ReportPath" -ForegroundColor Green

@@ -1,0 +1,41 @@
+. Сначала проверим результат сканирования
+Выполни:
+Get-Item C:\Temp\Log4jAudit\JndiLookup-Removal.csv |
+    Select-Object Length, LastWriteTime
+
+
+Затем:
+Import-Csv C:\Temp\Log4jAudit\JndiLookup-Removal.csv |
+    Measure-Object
+
+
+2. Проверим, есть ли вообще Log4j2 на дисках
+Выполни:
+Get-ChildItem C:\,D:\ -Filter "log4j*.jar" -File -Recurse -ErrorAction SilentlyContinue |
+    Select-Object FullName, Length
+
+
+Если у сервера есть другие диски, добавим их.
+3. Проверим наличие JndiLookup в конкретном JAR
+Если найдёшь, например, log4j-core-2.14.1.jar, выполни:
+jar tf "C:\путь\log4j-core-2.14.1.jar" |
+    Select-String "JndiLookup.class"
+
+
+Ожидаемый результат при наличии класса:
+org/apache/logging/log4j/core/lookup/JndiLookup.class
+
+
+4. Важный вопрос
+Пришли результаты следующих двух команд:
+Get-ChildItem C:\,D:\ -Filter "log4j*.jar" -File -Recurse -ErrorAction SilentlyContinue |
+    Select-Object -ExpandProperty FullName
+
+
+Get-ChildItem C:\,D:\ -Include *.war,*.ear,*.zip -File -Recurse -ErrorAction SilentlyContinue |
+    Measure-Object
+
+
+По ним поймём, нужно ли расширить сканирование на вложенные архивы.
+
+Пока ничего вручную не удаляй и не запускай скрипт с -Apply. Сначала установим, где именно находится Log4j2.

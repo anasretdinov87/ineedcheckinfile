@@ -1,0 +1,23 @@
+[Environment]::GetEnvironmentVariable(
+    "JAVA_TOOL_OPTIONS",
+    "Machine"
+)
+
+[Environment]::SetEnvironmentVariable(
+    "JAVA_TOOL_OPTIONS",
+    "-Dlog4j2.formatMsgNoLookups=true",
+    "Machine"
+)
+
+
+[Environment]::SetEnvironmentVariable(
+    "LOG4J_FORMAT_MSG_NO_LOOKUPS",
+    "true",
+    "Machine"
+)
+
+
+[Environment]::GetEnvironmentVariable(
+    "LOG4J_FORMAT_MSG_NO_LOOKUPS",
+    "Machine"
+)

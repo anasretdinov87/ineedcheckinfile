@@ -1,0 +1,21 @@
+$DatabaseFolderPattern = [regex]::Escape($Database.ID) + '\.\d+\.db$'
+
+$MatchedFolders = @(
+    Get-ChildItem -LiteralPath $SourceDataDir -Directory -Force |
+        Where-Object {
+            $_.Name -match "^$DatabaseFolderPattern"
+        }
+)
+
+if ($MatchedFolders.Count -eq 1) {
+    $ExpectedFolder = $MatchedFolders[0].FullName
+    $FolderExists = $true
+}
+else {
+    $ExpectedFolder = $null
+    $FolderExists = $false
+
+    if ($MatchedFolders.Count -gt 1) {
+        Write-Warning "Multiple folders found for database: $($Database.ID)"
+    }
+}

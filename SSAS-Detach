@@ -230,7 +230,7 @@ try {
         catch {
 
             $Item.DetachStatus = "FAILED"
-            $Item.DetachError = $_.Exception.Message
+            $Item | Add-Member -MemberType NoteProperty -Name "DetachError" -Value $_.Exception.Message -Force
 
             Write-Log "DETACH FAILED: $($Item.DatabaseID) - $_" "ERROR"
 

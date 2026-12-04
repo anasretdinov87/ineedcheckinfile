@@ -1,0 +1,19 @@
+$ManifestJson = Get-Content -LiteralPath $ManifestPath -Raw
+
+$Manifest = ConvertFrom-Json -InputObject $ManifestJson
+
+if ($Manifest -isnot [System.Array]) {
+    $Manifest = @($Manifest)
+}
+
+Write-Host "Manifest path: $ManifestPath"
+Write-Host "Manifest type: $($Manifest.GetType().FullName)"
+Write-Host "Databases to process: $($Manifest.Count)"
+
+if ($Manifest.Count -ne 24) {
+    throw "Unexpected database count: $($Manifest.Count)"
+}
+
+$Manifest |
+    Select-Object DatabaseID, DatabaseName, SourceFolder |
+    Format-Table -AutoSize

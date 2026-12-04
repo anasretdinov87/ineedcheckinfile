@@ -1,0 +1,5 @@
+$DataDir = "D:\mssql\OLAP\Data"
+
+Get-ChildItem -LiteralPath $DataDir -Directory -Force |
+    Select-Object Name, FullName, LastWriteTime |
+    Format-Table -AutoSize

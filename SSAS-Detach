@@ -1,0 +1,265 @@
+
+param(
+    [string]$ServerName = "localhost",
+
+    [string]$ManifestPath = "",
+
+    [string]$ProgressPath = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+$Timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+
+$LogFile = Join-Path $PSScriptRoot "Detach_$Timestamp.log"
+
+function Write-Log {
+    param(
+        [string]$Message,
+        [string]$Level = "INFO"
+    )
+
+    $Line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [$Level] $Message"
+
+    Add-Content -Path $LogFile -Value $Line -Encoding UTF8
+    Write-Host $Line
+}
+
+# --------------------------------------------------
+# 1. Find migration manifest
+# --------------------------------------------------
+
+if ([string]::IsNullOrWhiteSpace($ManifestPath)) {
+
+    $File = Get-ChildItem `
+        -Path (Join-Path $PSScriptRoot "SSAS_Migration\Migration_*.json") `
+        -File |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+
+    if (-not $File) {
+        throw "Migration manifest not found."
+    }
+
+    $ManifestPath = $File.FullName
+}
+
+if (-not (Test-Path -LiteralPath $ManifestPath)) {
+    throw "Manifest not found: $ManifestPath"
+}
+
+$Manifest = @(
+    Get-Content -LiteralPath $ManifestPath -Raw |
+        ConvertFrom-Json
+)
+
+if ($Manifest.Count -eq 0) {
+    throw "Manifest is empty."
+}
+
+# --------------------------------------------------
+# 2. Progress file
+# --------------------------------------------------
+
+if ([string]::IsNullOrWhiteSpace($ProgressPath)) {
+    $ProgressPath = Join-Path $PSScriptRoot "DetachProgress.json"
+}
+
+# --------------------------------------------------
+# 3. Validate source folders
+# --------------------------------------------------
+
+foreach ($Item in $Manifest) {
+
+    if (-not (Test-Path -LiteralPath $Item.SourceFolder -PathType Container)) {
+        throw "Source folder missing: $($Item.SourceFolder)"
+    }
+
+    if ($null -eq $Item.Detached) {
+        $Item | Add-Member -NotePropertyName Detached -NotePropertyValue $false
+    }
+
+    if ($null -eq $Item.DetachStatus) {
+        $Item | Add-Member -NotePropertyName DetachStatus -NotePropertyValue "PENDING"
+    }
+}
+
+Write-Log "Source folders verified."
+Write-Log "Databases to process: $($Manifest.Count)"
+
+# --------------------------------------------------
+# 4. Load AMO
+# --------------------------------------------------
+
+$AmoCandidates = @(
+    "$env:ProgramFiles\Microsoft SQL Server\120\SDK\Assemblies\Microsoft.AnalysisServices.dll",
+    "${env:ProgramFiles(x86)}\Microsoft SQL Server\120\SDK\Assemblies\Microsoft.AnalysisServices.dll"
+)
+
+$AmoPath = $AmoCandidates |
+    Where-Object { Test-Path $_ } |
+    Select-Object -First 1
+
+if (-not $AmoPath) {
+    throw "AMO 12.x not found."
+}
+
+[void][Reflection.Assembly]::LoadFrom($AmoPath)
+
+# --------------------------------------------------
+# 5. Show migration plan
+# --------------------------------------------------
+
+Write-Host ""
+Write-Host "DATABASES TO DETACH" -ForegroundColor Yellow
+
+$Manifest |
+    Select-Object DatabaseName, DatabaseID, SizeGB, SourceFolder |
+    Format-Table -AutoSize
+
+Write-Host ""
+Write-Host "WARNING:"
+Write-Host "Backup verification is disabled."
+Write-Host "Original database files on D: will NOT be deleted."
+Write-Host "Selected databases will become unavailable."
+Write-Host ""
+
+$Confirmation = Read-Host "Type DETACH to continue"
+
+if ($Confirmation -cne "DETACH") {
+    throw "Operation cancelled."
+}
+
+# --------------------------------------------------
+# 6. Detach password
+# --------------------------------------------------
+
+$SecurePassword = Read-Host `
+    "Enter Detach password and save it securely" `
+    -AsSecureString
+
+$Bstr = [IntPtr]::Zero
+$DetachPassword = $null
+
+try {
+
+    $Bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR(
+        $SecurePassword
+    )
+
+    $DetachPassword = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
+        $Bstr
+    )
+
+    if ([string]::IsNullOrWhiteSpace($DetachPassword)) {
+        throw "Detach password cannot be empty."
+    }
+
+    # --------------------------------------------------
+    # 7. Detach databases one by one
+    # --------------------------------------------------
+
+    $Index = 0
+
+    foreach ($Item in $Manifest) {
+
+        $Index++
+
+        if ($Item.Detached -eq $true) {
+            Write-Log "Already detached, skipping: $($Item.DatabaseID)"
+            continue
+        }
+
+        Write-Log "======================================"
+        Write-Log "Database $Index of $($Manifest.Count)"
+        Write-Log "Detaching: $($Item.DatabaseName) [$($Item.DatabaseID)]"
+
+        $Server = New-Object Microsoft.AnalysisServices.Server
+
+        try {
+
+            $Server.Connect($ServerName)
+
+            $Database = $Server.Databases |
+                Where-Object {
+                    $_.ID -eq $Item.DatabaseID
+                } |
+                Select-Object -First 1
+
+            if ($null -eq $Database) {
+                throw "Database is not attached to SSAS."
+            }
+
+            $Database.Detach($DetachPassword)
+
+            $Server.Disconnect()
+
+            # Verify using a new connection
+            $VerifyServer = New-Object Microsoft.AnalysisServices.Server
+
+            try {
+
+                $VerifyServer.Connect($ServerName)
+
+                $StillExists = @(
+                    $VerifyServer.Databases |
+                        Where-Object {
+                            $_.ID -eq $Item.DatabaseID
+                        }
+                ).Count -gt 0
+
+                if ($StillExists) {
+                    throw "Database is still visible after Detach."
+                }
+
+            }
+            finally {
+
+                if ($VerifyServer.Connected) {
+                    $VerifyServer.Disconnect()
+                }
+            }
+
+            $Item.Detached = $true
+            $Item.DetachStatus = "SUCCESS"
+            $Item.DetachTimestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+
+            Write-Log "DETACH SUCCESS: $($Item.DatabaseID)"
+
+        }
+        catch {
+
+            $Item.DetachStatus = "FAILED"
+            $Item.DetachError = $_.Exception.Message
+
+            Write-Log "DETACH FAILED: $($Item.DatabaseID) - $_" "ERROR"
+
+            throw
+        }
+        finally {
+
+            if ($Server.Connected) {
+                $Server.Disconnect()
+            }
+        }
+
+        # Save progress after each database
+        $Manifest |
+            ConvertTo-Json -Depth 6 |
+            Set-Content -LiteralPath $ProgressPath -Encoding UTF8
+
+    }
+
+    Write-Log "======================================"
+    Write-Log "ALL DATABASES DETACHED SUCCESSFULLY."
+
+}
+finally {
+
+    if ($Bstr -ne [IntPtr]::Zero) {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr)
+    }
+
+    $DetachPassword = $null
+    $SecurePassword = $null
+}

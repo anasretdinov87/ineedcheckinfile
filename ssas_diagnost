@@ -1,0 +1,41 @@
+[void][Reflection.Assembly]::Load(
+    "Microsoft.AnalysisServices"
+)
+
+$Server = New-Object Microsoft.AnalysisServices.Server
+
+try {
+    $Server.Connect("localhost")
+
+    Write-Host "SERVER INFORMATION"
+    Write-Host "----------------------------"
+
+    Write-Host "Name: $($Server.Name)"
+    Write-Host "ID: $($Server.ID)"
+    Write-Host "Version: $($Server.Version)"
+    Write-Host "Connected: $($Server.Connected)"
+
+    Write-Host ""
+    Write-Host "DATABASE COLLECTION"
+    Write-Host "----------------------------"
+
+    Write-Host "Databases count: $($Server.Databases.Count)"
+
+    foreach ($Db in $Server.Databases) {
+        Write-Host "Database: $($Db.Name)"
+        Write-Host "ID: $($Db.ID)"
+        Write-Host "Cubes: $($Db.Cubes.Count)"
+
+        foreach ($Cube in $Db.Cubes) {
+            Write-Host "  Cube: $($Cube.Name)"
+        }
+    }
+}
+catch {
+    Write-Host "ERROR: $_" -ForegroundColor Red
+}
+finally {
+    if ($Server.Connected) {
+        $Server.Disconnect()
+    }
+}

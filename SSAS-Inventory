@@ -1,0 +1,254 @@
+
+param(
+    [string]$ServerName = "localhost",
+
+    [string]$SourceDataDir = "D:\mssql\OLAP\Data",
+
+    [int]$Year = 2026,
+
+    [string]$OutputDir = ".\SSAS_Inventory"
+)
+
+$ErrorActionPreference = "Stop"
+
+# --------------------------------------------------
+# 1. Initialize
+# --------------------------------------------------
+
+New-Item -ItemType Directory -Path $OutputDir -Force |
+    Out-Null
+
+$StartDate = [datetime]::new($Year, 1, 1)
+$EndDate = $StartDate.AddYears(1)
+
+$CubeReport = Join-Path $OutputDir "Cubes_$Year.csv"
+$DatabaseReport = Join-Path $OutputDir "Databases_$Year.csv"
+
+Write-Host "======================================"
+Write-Host "SSAS OLAP INVENTORY"
+Write-Host "Server: $ServerName"
+Write-Host "Year: $Year"
+Write-Host "Source: $SourceDataDir"
+Write-Host "======================================"
+
+# --------------------------------------------------
+# 2. Load AMO 12.x
+# --------------------------------------------------
+
+$AmoCandidates = @(
+    "$env:ProgramFiles\Microsoft SQL Server\120\SDK\Assemblies\Microsoft.AnalysisServices.dll",
+    "${env:ProgramFiles(x86)}\Microsoft SQL Server\120\SDK\Assemblies\Microsoft.AnalysisServices.dll"
+)
+
+$AmoPath = $AmoCandidates |
+    Where-Object { Test-Path $_ } |
+    Select-Object -First 1
+
+if (-not $AmoPath) {
+    throw "AMO 12.x not found. Check SQL Server 2014 SDK Assemblies."
+}
+
+$AmoAssembly = [Reflection.Assembly]::LoadFrom($AmoPath)
+
+Write-Host "AMO version: $($AmoAssembly.GetName().Version)"
+
+# --------------------------------------------------
+# 3. Connect to SSAS
+# --------------------------------------------------
+
+$Server = New-Object Microsoft.AnalysisServices.Server
+
+$CubeRows = New-Object System.Collections.Generic.List[object]
+$DatabaseRows = New-Object System.Collections.Generic.List[object]
+
+try {
+
+    $Server.Connect($ServerName)
+
+    Write-Host "Connected to SSAS."
+    Write-Host "Server version: $($Server.Version)"
+
+    # --------------------------------------------------
+    # 4. Enumerate databases and cubes
+    # --------------------------------------------------
+
+    foreach ($Database in $Server.Databases) {
+
+        Write-Host ""
+        Write-Host "Database: $($Database.Name) [$($Database.ID)]"
+
+        $DatabaseCubes = @()
+        $SelectedCubeCount = 0
+
+        foreach ($Cube in $Database.Cubes) {
+
+            $Created = $Cube.CreatedTimestamp
+            $Updated = $Cube.LastSchemaUpdate
+
+            $CreatedInYear = (
+                $null -ne $Created -and
+                $Created -ge $StartDate -and
+                $Created -lt $EndDate
+            )
+
+            $UpdatedInYear = (
+                $null -ne $Updated -and
+                $Updated -ge $StartDate -and
+                $Updated -lt $EndDate
+            )
+
+            $Selected = $CreatedInYear -or $UpdatedInYear
+
+            if ($Selected) {
+                $SelectedCubeCount++
+            }
+
+            $CubeInfo = [PSCustomObject]@{
+                DatabaseID = $Database.ID
+                DatabaseName = $Database.Name
+
+                CubeID = $Cube.ID
+                CubeName = $Cube.Name
+
+                CreatedTimestamp = $Created
+                LastSchemaUpdate = $Updated
+
+                CreatedInYear = $CreatedInYear
+                UpdatedInYear = $UpdatedInYear
+
+                Selected = $Selected
+            }
+
+            $DatabaseCubes += $CubeInfo
+
+            Write-Host (
+                "  Cube: {0} | Created: {1} | Updated: {2} | Selected: {3}" -f
+                $Cube.Name,
+                $Created,
+                $Updated,
+                $Selected
+            )
+        }
+
+        # --------------------------------------------------
+        # 5. Select entire database if any cube qualifies
+        # --------------------------------------------------
+
+        $DatabaseSelected = $SelectedCubeCount -gt 0
+
+        $ExpectedFolder = Join-Path `
+            $SourceDataDir `
+            "$($Database.ID).0.db"
+
+        $FolderExists = Test-Path `
+            -LiteralPath $ExpectedFolder `
+            -PathType Container
+
+        foreach ($CubeInfo in $DatabaseCubes) {
+
+            $CubeInfo |
+                Add-Member -NotePropertyName DatabaseSelected `
+                    -NotePropertyValue $DatabaseSelected
+
+            $CubeRows.Add($CubeInfo)
+        }
+
+        $DatabaseRows.Add(
+            [PSCustomObject]@{
+                DatabaseID = $Database.ID
+                DatabaseName = $Database.Name
+
+                CubeCount = $DatabaseCubes.Count
+                SelectedCubeCount = $SelectedCubeCount
+
+                SelectedForMigration = $DatabaseSelected
+
+                SourceFolder = $ExpectedFolder
+                SourceFolderExists = $FolderExists
+
+                ReadyForNextStep = (
+                    $DatabaseSelected -and
+                    $FolderExists
+                )
+            }
+        )
+
+        if ($DatabaseSelected) {
+
+            Write-Host "  >>> DATABASE SELECTED FOR MIGRATION" `
+                -ForegroundColor Green
+
+            if (-not $FolderExists) {
+                Write-Warning "  Expected database folder not found!"
+            }
+        }
+    }
+
+    # --------------------------------------------------
+    # 6. Export reports
+    # --------------------------------------------------
+
+    $CubeRows |
+        Export-Csv -Path $CubeReport `
+            -NoTypeInformation `
+            -Encoding UTF8
+
+    $DatabaseRows |
+        Export-Csv -Path $DatabaseReport `
+            -NoTypeInformation `
+            -Encoding UTF8
+
+    # --------------------------------------------------
+    # 7. Summary
+    # --------------------------------------------------
+
+    $TotalDatabases = $DatabaseRows.Count
+
+    $SelectedDatabases = @(
+        $DatabaseRows |
+            Where-Object { $_.SelectedForMigration }
+    )
+
+    $ReadyDatabases = @(
+        $DatabaseRows |
+            Where-Object { $_.ReadyForNextStep }
+    )
+
+    $SelectedCubes = @(
+        $CubeRows |
+            Where-Object { $_.Selected }
+    )
+
+    Write-Host ""
+    Write-Host "======================================"
+    Write-Host "INVENTORY SUMMARY"
+    Write-Host "======================================"
+
+    Write-Host "Total databases: $TotalDatabases"
+    Write-Host "Total cubes: $($CubeRows.Count)"
+    Write-Host "Selected cubes: $($SelectedCubes.Count)"
+    Write-Host "Selected databases: $($SelectedDatabases.Count)"
+    Write-Host "Ready databases: $($ReadyDatabases.Count)"
+
+    Write-Host ""
+    Write-Host "DATABASES TO MIGRATE:"
+
+    $SelectedDatabases |
+        Format-Table DatabaseName, DatabaseID,
+            SelectedCubeCount, SourceFolderExists -AutoSize
+
+    Write-Host ""
+    Write-Host "Reports:"
+    Write-Host $CubeReport
+    Write-Host $DatabaseReport
+
+    Write-Host ""
+    Write-Host "Inventory completed."
+
+}
+finally {
+
+    if ($Server.Connected) {
+        $Server.Disconnect()
+    }
+}

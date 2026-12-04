@@ -1,0 +1,222 @@
+
+param(
+    [string]$ReportPath = ".\SSAS_Inventory\Databases_2026.csv",
+
+    [string]$TargetDataDir = "E:\mssql\OLAP\Data",
+
+    [string]$OutputDir = ".\SSAS_Migration",
+
+    [int]$ReservePercent = 15
+)
+
+$ErrorActionPreference = "Stop"
+
+# --------------------------------------------------
+# 1. Initialize
+# --------------------------------------------------
+
+$Timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+
+New-Item -ItemType Directory -Path $OutputDir -Force |
+    Out-Null
+
+$ManifestPath = Join-Path $OutputDir "Migration_$Timestamp.json"
+$CsvPath = Join-Path $OutputDir "Migration_$Timestamp.csv"
+$LogPath = Join-Path $OutputDir "Prepare_$Timestamp.log"
+
+function Write-Log {
+    param([string]$Message)
+
+    $Line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $Message"
+
+    Add-Content -Path $LogPath -Value $Line -Encoding UTF8
+
+    Write-Host $Line
+}
+
+# --------------------------------------------------
+# 2. Validate report
+# --------------------------------------------------
+
+if (-not (Test-Path -LiteralPath $ReportPath)) {
+    throw "Inventory report not found: $ReportPath"
+}
+
+$Report = Import-Csv -LiteralPath $ReportPath
+
+if (-not $Report) {
+    throw "Inventory report is empty."
+}
+
+$Selected = @(
+    $Report | Where-Object {
+        $_.SelectedForMigration -eq "True"
+    }
+)
+
+if ($Selected.Count -eq 0) {
+    throw "No databases selected for migration."
+}
+
+Write-Log "Selected databases: $($Selected.Count)"
+
+# --------------------------------------------------
+# 3. Validate destination
+# --------------------------------------------------
+
+$TargetDataDir = [IO.Path]::GetFullPath(
+    $TargetDataDir
+).TrimEnd('\')
+
+$TargetDrive = [IO.Path]::GetPathRoot($TargetDataDir)
+
+if (-not (Test-Path $TargetDrive)) {
+    throw "Target drive not found: $TargetDrive"
+}
+
+if (-not (Test-Path $TargetDataDir)) {
+
+    New-Item -ItemType Directory `
+        -Path $TargetDataDir -Force |
+        Out-Null
+}
+
+# --------------------------------------------------
+# 4. Build migration manifest
+# --------------------------------------------------
+
+$Manifest = @()
+[long]$TotalBytes = 0
+[long]$TotalFiles = 0
+
+foreach ($Db in $Selected) {
+
+    Write-Log "Checking database: $($Db.DatabaseName)"
+
+    if ($Db.SourceFolderExists -ne "True" -or
+        $Db.ReadyForNextStep -ne "True") {
+
+        throw "Database is not ready: $($Db.DatabaseName)"
+    }
+
+    $SourceFolder = $Db.SourceFolder
+
+    if (-not (Test-Path -LiteralPath $SourceFolder -PathType Container)) {
+        throw "Source folder not found: $SourceFolder"
+    }
+
+    $FolderName = Split-Path $SourceFolder -Leaf
+
+    $DestinationFolder = Join-Path `
+        $TargetDataDir `
+        $FolderName
+
+    if (Test-Path -LiteralPath $DestinationFolder) {
+        throw "Destination folder already exists: $DestinationFolder"
+    }
+
+    $Files = @(
+        Get-ChildItem -LiteralPath $SourceFolder `
+            -Recurse -File -Force
+    )
+
+    [long]$DatabaseBytes = (
+        $Files |
+            Measure-Object -Property Length -Sum
+    ).Sum
+
+    $FileCount = $Files.Count
+
+    if ($FileCount -eq 0) {
+        throw "Database folder contains no files: $SourceFolder"
+    }
+
+    $TotalBytes += $DatabaseBytes
+    $TotalFiles += $FileCount
+
+    $Manifest += [PSCustomObject]@{
+        DatabaseID = $Db.DatabaseID
+        DatabaseName = $Db.DatabaseName
+
+        SourceFolder = $SourceFolder
+        DestinationFolder = $DestinationFolder
+
+        CubeCount = [int]$Db.CubeCount
+        SelectedCubeCount = [int]$Db.SelectedCubeCount
+
+        FileCount = $FileCount
+        SizeBytes = $DatabaseBytes
+        SizeGB = [math]::Round(
+            $DatabaseBytes / 1GB, 2
+        )
+
+        Detached = $false
+        Copied = $false
+        Verified = $false
+        Attached = $false
+    }
+
+    Write-Log "Files: $FileCount"
+    Write-Log "Size: $([math]::Round($DatabaseBytes / 1GB, 2)) GB"
+    Write-Log "Destination: $DestinationFolder"
+}
+
+# --------------------------------------------------
+# 5. Check free space
+# --------------------------------------------------
+
+$Volume = Get-Volume -DriveLetter $TargetDrive.Substring(0,1)
+
+$FreeBytes = [long]$Volume.SizeRemaining
+
+$RequiredBytes = [long](
+    $TotalBytes * (1 + $ReservePercent / 100.0)
+)
+
+Write-Log "Total files: $TotalFiles"
+Write-Log "Total size: $([math]::Round($TotalBytes / 1GB, 2)) GB"
+Write-Log "Free space: $([math]::Round($FreeBytes / 1GB, 2)) GB"
+Write-Log "Required with reserve: $([math]::Round($RequiredBytes / 1GB, 2)) GB"
+
+if ($FreeBytes -lt $RequiredBytes) {
+    throw "Insufficient free space on target drive."
+}
+
+# --------------------------------------------------
+# 6. Save manifest
+# --------------------------------------------------
+
+$Manifest |
+    ConvertTo-Json -Depth 5 |
+    Set-Content -LiteralPath $ManifestPath -Encoding UTF8
+
+$Manifest |
+    Select-Object DatabaseID, DatabaseName,
+        SourceFolder, DestinationFolder,
+        CubeCount, SelectedCubeCount,
+        FileCount, SizeGB |
+    Export-Csv -LiteralPath $CsvPath `
+        -NoTypeInformation -Encoding UTF8
+
+# --------------------------------------------------
+# 7. Summary
+# --------------------------------------------------
+
+Write-Log "===================================="
+Write-Log "PREPARATION COMPLETED"
+Write-Log "Databases: $($Manifest.Count)"
+Write-Log "Total size: $([math]::Round($TotalBytes / 1GB, 2)) GB"
+Write-Log "Manifest: $ManifestPath"
+Write-Log "CSV: $CsvPath"
+Write-Log "===================================="
+
+Write-Host ""
+Write-Host "MIGRATION PLAN:" -ForegroundColor Green
+
+$Manifest |
+    Format-Table DatabaseName, SizeGB,
+        FileCount, DestinationFolder -AutoSize
+
+Write-Host ""
+Write-Host "No SSAS databases were detached."
+Write-Host "No source files were modified."

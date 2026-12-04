@@ -1,0 +1,12 @@
+$Json = Get-Content ".\SSAS_Migration\Migration_*.json" -Raw
+
+$Parsed = ConvertFrom-Json -InputObject $Json
+
+Write-Host "Object type:"
+$Parsed.GetType().FullName
+
+Write-Host "Count:"
+$Parsed.Count
+
+Write-Host "First level properties:"
+$Parsed.PSObject.Properties.Name

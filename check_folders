@@ -1,0 +1,109 @@
+
+$ErrorActionPreference = "Stop"
+
+$SourceRoot = "D:\mssql\OLAP\Data"
+$TargetRoot = "E:\mssql\OLAP\Data"
+
+$ManifestPath = Get-ChildItem ".\SSAS_Migration\Migration_*.json" |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1 -ExpandProperty FullName
+
+if (-not $ManifestPath) {
+    throw "Migration manifest not found."
+}
+
+$Manifest = ConvertFrom-Json (Get-Content -LiteralPath $ManifestPath -Raw)
+
+if ($Manifest -isnot [array]) {
+    $Manifest = @($Manifest)
+}
+
+if ($Manifest.Count -ne 24) {
+    throw "Expected 24 databases, found $($Manifest.Count)."
+}
+
+$Results = foreach ($Item in $Manifest) {
+
+    $FolderName = Split-Path $Item.SourceFolder -Leaf
+    $Source = Join-Path $SourceRoot $FolderName
+    $Target = Join-Path $TargetRoot $FolderName
+
+    if (!(Test-Path -LiteralPath $Source)) {
+        throw "Source folder missing: $Source"
+    }
+
+    if (!(Test-Path -LiteralPath $Target)) {
+        throw "Target folder missing: $Target"
+    }
+
+    Write-Host "Checking $($Item.DatabaseID) ..." -ForegroundColor Cyan
+
+    $SourceFiles = @(Get-ChildItem -LiteralPath $Source -File -Recurse -Force)
+    $TargetFiles = @(Get-ChildItem -LiteralPath $Target -File -Recurse -Force)
+
+    $SourceMap = @{}
+    $TargetMap = @{}
+
+    foreach ($File in $SourceFiles) {
+        $RelativePath = $File.FullName.Substring($Source.Length).TrimStart('\')
+        $SourceMap[$RelativePath] = [long]$File.Length
+    }
+
+    foreach ($File in $TargetFiles) {
+        $RelativePath = $File.FullName.Substring($Target.Length).TrimStart('\')
+        $TargetMap[$RelativePath] = [long]$File.Length
+    }
+
+    $Missing = @(
+        $SourceMap.Keys | Where-Object { !$TargetMap.ContainsKey($_) }
+    )
+
+    $Extra = @(
+        $TargetMap.Keys | Where-Object { !$SourceMap.ContainsKey($_) }
+    )
+
+    $SizeMismatch = @(
+        $SourceMap.Keys |
+            Where-Object {
+                $TargetMap.ContainsKey($_) -and
+                $SourceMap[$_] -ne $TargetMap[$_]
+            }
+    )
+
+    $SourceBytes = [long]0
+    $TargetBytes = [long]0
+
+    foreach ($Size in $SourceMap.Values) {
+        $SourceBytes += [long]$Size
+    }
+
+    foreach ($Size in $TargetMap.Values) {
+        $TargetBytes += [long]$Size
+    }
+
+    [PSCustomObject]@{
+        DatabaseID    = $Item.DatabaseID
+        SourceFiles   = $SourceFiles.Count
+        TargetFiles   = $TargetFiles.Count
+        SourceGB      = [math]::Round($SourceBytes / 1GB, 2)
+        TargetGB      = [math]::Round($TargetBytes / 1GB, 2)
+        MissingFiles  = $Missing.Count
+        ExtraFiles    = $Extra.Count
+        SizeMismatch  = $SizeMismatch.Count
+        Result        = if (
+            $Missing.Count -eq 0 -and
+            $Extra.Count -eq 0 -and
+            $SizeMismatch.Count -eq 0
+        ) { "OK" } else { "ERROR" }
+    }
+}
+
+$Results | Format-Table -AutoSize
+
+$Failed = @($Results | Where-Object { $_.Result -ne "OK" })
+
+if ($Failed.Count -gt 0) {
+    throw "Copy verification failed for $($Failed.Count) database(s). Do not attach yet."
+}
+
+Write-Host "SUCCESS: All 24 database folders verified." -ForegroundColor Green

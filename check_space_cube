@@ -1,0 +1,27 @@
+$Report = Import-Csv ".\SSAS_Inventory\Databases_2026.csv"
+
+$Selected = $Report |
+    Where-Object {
+        $_.SelectedForMigration -eq "True"
+    }
+
+$TotalSize = 0
+
+foreach ($Db in $Selected) {
+
+    $Size = (
+        Get-ChildItem -LiteralPath $Db.SourceFolder `
+            -Recurse -File -Force |
+        Measure-Object -Property Length -Sum
+    ).Sum
+
+    $TotalSize += $Size
+
+    [PSCustomObject]@{
+        Database = $Db.DatabaseName
+        Folder = $Db.SourceFolder
+        SizeGB = [math]::Round($Size / 1GB, 2)
+    }
+}
+
+Write-Host "TOTAL SIZE: $([math]::Round($TotalSize / 1GB, 2)) GB"

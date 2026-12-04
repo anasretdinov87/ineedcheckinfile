@@ -1,0 +1,6 @@
+Set-ExecutionPolicy -Scope Process Bypass
+
+.\01-SSAS-Inventory.ps1 `
+    -ServerName "localhost" `
+    -SourceDataDir "D:\mssql\OLAP\Data" `
+    -Year 2026

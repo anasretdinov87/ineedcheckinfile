@@ -1,0 +1,7 @@
+$Server = New-Object Microsoft.AnalysisServices.Server
+$Server.Connect($ServerName)
+
+$Server.Databases |
+    Select-Object Name, ID
+
+$Server.Disconnect()

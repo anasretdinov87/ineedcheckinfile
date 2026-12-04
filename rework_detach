@@ -1,0 +1,14 @@
+$ManifestJson = Get-Content -LiteralPath $ManifestPath -Raw
+
+$Manifest = @(ConvertFrom-Json -InputObject $ManifestJson)
+
+Write-Host "Manifest path: $ManifestPath"
+Write-Host "Manifest entries: $($Manifest.Count)"
+
+if ($Manifest.Count -ne 24) {
+    throw "Unexpected database count: $($Manifest.Count). Expected: 24"
+}
+
+$Manifest |
+    Select-Object DatabaseID, DatabaseName |
+    Format-Table -AutoSize

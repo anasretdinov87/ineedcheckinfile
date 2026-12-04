@@ -5,3 +5,58 @@ $Server.Databases |
     Select-Object Name, ID
 
 $Server.Disconnect()
+
+
+
+$ErrorActionPreference = "Stop"
+
+$SourceRoot = "D:\mssql\OLAP\Data"
+$TargetRoot = "E:\mssql\OLAP\Data"
+
+$ManifestPath = Get-ChildItem ".\SSAS_Migration\Migration_*.json" |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1 -ExpandProperty FullName
+
+if (-not $ManifestPath) {
+    throw "Migration manifest not found."
+}
+
+$Manifest = ConvertFrom-Json (Get-Content $ManifestPath -Raw)
+
+if ($Manifest -isnot [array]) {
+    $Manifest = @($Manifest)
+}
+
+if ($Manifest.Count -ne 24) {
+    throw "Expected 24 databases, found $($Manifest.Count)."
+}
+
+foreach ($Item in $Manifest) {
+
+    $FolderName = Split-Path $Item.SourceFolder -Leaf
+    $Source = Join-Path $SourceRoot $FolderName
+    $Target = Join-Path $TargetRoot $FolderName
+
+    if (-not (Test-Path $Source)) {
+        throw "Source folder not found: $Source"
+    }
+
+    if (Test-Path $Target) {
+        throw "Target folder already exists: $Target"
+    }
+
+    Write-Host "Copying $($Item.DatabaseID): $FolderName"
+
+    & robocopy $Source $Target /E /COPY:DAT /DCOPY:DAT /R:2 /W:5 /MT:4 /NP
+
+    $RobocopyCode = $LASTEXITCODE
+
+    if ($RobocopyCode -ge 8) {
+        throw "Robocopy failed for $FolderName. Exit code: $RobocopyCode"
+    }
+
+    Write-Host "Copied successfully: $FolderName"
+}
+
+Write-Host "All 24 database folders copied."
+

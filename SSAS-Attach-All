@@ -1,0 +1,335 @@
+
+#requires -Version 3.0
+
+$ErrorActionPreference = "Stop"
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+$ServerName = "localhost"
+
+$AmoPath = "$env:ProgramFiles\Microsoft SQL Server\120\SDK\Assemblies\Microsoft.AnalysisServices.dll"
+
+if (-not (Test-Path -LiteralPath $AmoPath)) {
+    $AmoPath = "${env:ProgramFiles(x86)}\Microsoft SQL Server\120\SDK\Assemblies\Microsoft.AnalysisServices.dll"
+}
+
+if (-not (Test-Path -LiteralPath $AmoPath)) {
+    throw "AMO assembly not found: $AmoPath"
+}
+
+Add-Type -Path $AmoPath
+
+# ============================================================
+# LOGGING
+# ============================================================
+
+$LogDirectory = Join-Path $PSScriptRoot "SSAS_Attach_Logs"
+
+if (-not (Test-Path -LiteralPath $LogDirectory)) {
+    New-Item -ItemType Directory -Path $LogDirectory | Out-Null
+}
+
+$Timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+
+$LogPath = Join-Path $LogDirectory "Attach_$Timestamp.log"
+$CsvPath = Join-Path $LogDirectory "AttachResults_$Timestamp.csv"
+
+function Write-Log {
+    param(
+        [string]$Message,
+        [string]$Level = "INFO"
+    )
+
+    $Line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [$Level] $Message"
+
+    Write-Host $Line
+    Add-Content -LiteralPath $LogPath -Value $Line
+}
+
+# ============================================================
+# LOAD DETACH REPORT
+# ============================================================
+
+$DetachLogDirectory = Join-Path $PSScriptRoot "SSAS_Detach_Logs"
+
+$DetachReport = Get-ChildItem `
+    -LiteralPath $DetachLogDirectory `
+    -Filter "DetachResults_*.csv" `
+    -File |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+
+if ($null -eq $DetachReport) {
+    throw "Detach CSV report not found."
+}
+
+Write-Log "Detach report: $($DetachReport.FullName)"
+
+$DetachResults = @(
+    Import-Csv -LiteralPath $DetachReport.FullName
+)
+
+$DetachedDatabases = @(
+    $DetachResults |
+        Where-Object {
+            $_.DetachStatus -eq "SUCCESS"
+        }
+)
+
+if ($DetachedDatabases.Count -eq 0) {
+    throw "No successfully detached databases found in report."
+}
+
+Write-Log "Databases to attach: $($DetachedDatabases.Count)"
+
+# ============================================================
+# GET SSAS DATA DIRECTORY
+# ============================================================
+
+$DiscoveryServer = New-Object Microsoft.AnalysisServices.Server
+
+try {
+
+    $DiscoveryServer.Connect($ServerName)
+
+    $DataDirProperty = $DiscoveryServer.ServerProperties["DataDir"]
+
+    if ($null -eq $DataDirProperty) {
+        throw "SSAS DataDir property not found."
+    }
+
+    $DataRoot = [string]$DataDirProperty.Value
+
+}
+finally {
+
+    if ($DiscoveryServer.Connected) {
+        $DiscoveryServer.Disconnect()
+    }
+}
+
+if (!(Test-Path -LiteralPath $DataRoot)) {
+    throw "SSAS DataDir does not exist: $DataRoot"
+}
+
+Write-Log "SSAS DataDir: $DataRoot"
+
+# ============================================================
+# FIND ALL DATABASE FOLDERS
+# ============================================================
+
+$AttachCandidates = @()
+
+foreach ($Item in $DetachedDatabases) {
+
+    if ([string]::IsNullOrWhiteSpace($Item.DatabaseID)) {
+        throw "Empty DatabaseID in detach report."
+    }
+
+    $EscapedID = [regex]::Escape($Item.DatabaseID)
+
+    # Supports .0.db, .7.db, .12.db, etc.
+    $MatchingFolders = @(
+        Get-ChildItem -LiteralPath $DataRoot -Directory -Force |
+            Where-Object {
+                $_.Name -match "^$EscapedID\.\d+\.db$"
+            }
+    )
+
+    if ($MatchingFolders.Count -eq 0) {
+        throw "Database folder not found: $($Item.DatabaseID). No databases have been attached yet."
+    }
+
+    if ($MatchingFolders.Count -gt 1) {
+        throw "Multiple folders found for DatabaseID: $($Item.DatabaseID). Resolve manually."
+    }
+
+    $AttachCandidates += [PSCustomObject]@{
+        DatabaseName = $Item.DatabaseName
+        DatabaseID   = $Item.DatabaseID
+        CubeCount    = $Item.CubeCount
+        FolderPath   = $MatchingFolders[0].FullName
+    }
+}
+
+Write-Log "All database folders successfully located."
+
+# ============================================================
+# SHOW PLAN AND CONFIRM
+# ============================================================
+
+Write-Host ""
+Write-Host "SSAS SERVER: $ServerName"
+Write-Host "DATA DIRECTORY: $DataRoot"
+Write-Host ""
+
+$AttachCandidates |
+    Format-Table DatabaseName, DatabaseID, CubeCount, FolderPath -AutoSize
+
+Write-Host ""
+Write-Host "WARNING: All listed databases will be attached."
+Write-Host "Attach mode: ReadWrite"
+Write-Host "Password: None"
+Write-Host ""
+
+$Confirmation = Read-Host "Type ATTACH ALL to continue"
+
+if ($Confirmation -cne "ATTACH ALL") {
+    Write-Log "Operation cancelled by user."
+    return
+}
+
+# ============================================================
+# ATTACH DATABASES
+# ============================================================
+
+$Results = @()
+$Index = 0
+
+foreach ($Item in $AttachCandidates) {
+
+    $Index++
+
+    $Result = [PSCustomObject]@{
+        DatabaseName = $Item.DatabaseName
+        DatabaseID   = $Item.DatabaseID
+        FolderPath   = $Item.FolderPath
+        AttachStatus = "PENDING"
+        AttachTimestamp = $null
+        AttachError  = $null
+    }
+
+    Write-Log "=============================================="
+    Write-Log "Database $Index of $($AttachCandidates.Count)"
+    Write-Log "Attaching: $($Item.DatabaseName) [$($Item.DatabaseID)]"
+    Write-Log "Folder: $($Item.FolderPath)"
+
+    $Server = New-Object Microsoft.AnalysisServices.Server
+    $VerifyServer = $null
+
+    try {
+
+        $Server.Connect($ServerName)
+
+        # Do not attach an already attached database.
+        $Existing = @(
+            $Server.Databases |
+                Where-Object {
+                    $_.ID -eq $Item.DatabaseID
+                }
+        )
+
+        if ($Existing.Count -gt 0) {
+            $Result.AttachStatus = "ALREADY_ATTACHED"
+            $Result.AttachTimestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+
+            Write-Log "Already attached, skipping: $($Item.DatabaseID)"
+        }
+        else {
+
+            # Attach without password, in ReadWrite mode.
+            $Server.Attach(
+                $Item.FolderPath,
+                [Microsoft.AnalysisServices.ReadWriteMode]::ReadWrite
+            )
+
+            $Server.Disconnect()
+
+            # Verify with a new connection.
+            $VerifyServer = New-Object Microsoft.AnalysisServices.Server
+            $VerifyServer.Connect($ServerName)
+
+            $Attached = @(
+                $VerifyServer.Databases |
+                    Where-Object {
+                        $_.ID -eq $Item.DatabaseID
+                    }
+            ).Count -gt 0
+
+            if (!$Attached) {
+                throw "Database is not visible after Attach."
+            }
+
+            $Result.AttachStatus = "SUCCESS"
+            $Result.AttachTimestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+
+            Write-Log "ATTACH SUCCESS: $($Item.DatabaseID)" "SUCCESS"
+        }
+
+    }
+    catch {
+
+        $Result.AttachStatus = "FAILED"
+        $Result.AttachError = $_.Exception.Message
+        $Result.AttachTimestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+
+        Write-Log "ATTACH FAILED: $($Item.DatabaseID) - $($_.Exception.Message)" "ERROR"
+    }
+    finally {
+
+        if ($VerifyServer -and $VerifyServer.Connected) {
+            $VerifyServer.Disconnect()
+        }
+
+        if ($Server -and $Server.Connected) {
+            $Server.Disconnect()
+        }
+    }
+
+    $Results += $Result
+
+    # Save progress after each database.
+    $Results |
+        Export-Csv -LiteralPath $CsvPath -NoTypeInformation -Encoding UTF8
+
+    Write-Log "Progress saved: $Index of $($AttachCandidates.Count)"
+}
+
+# ============================================================
+# FINAL SUMMARY
+# ============================================================
+
+$SuccessCount = @(
+    $Results | Where-Object { $_.AttachStatus -eq "SUCCESS" }
+).Count
+
+$AlreadyAttachedCount = @(
+    $Results | Where-Object { $_.AttachStatus -eq "ALREADY_ATTACHED" }
+).Count
+
+$FailedCount = @(
+    $Results | Where-Object { $_.AttachStatus -eq "FAILED" }
+).Count
+
+Write-Log "=============================================="
+Write-Log "ATTACH OPERATION FINISHED"
+Write-Log "Total: $($Results.Count)"
+Write-Log "Successful: $SuccessCount"
+Write-Log "Already attached: $AlreadyAttachedCount"
+Write-Log "Failed: $FailedCount"
+Write-Log "CSV report: $CsvPath"
+Write-Log "Log file: $LogPath"
+
+Write-Host ""
+$Results | Format-Table DatabaseName, AttachStatus -AutoSize
+
+if ($FailedCount -gt 0) {
+    Write-Host "WARNING: Some databases failed to attach." -ForegroundColor Red
+}
+else {
+    Write-Host "ALL DATABASES ARE ATTACHED." -ForegroundColor Green
+}
+
+
+Структура каталогов должна выглядеть так:
+Папка со скриптами
+│
+├── SSAS-Detach-All.ps1
+├── SSAS-Attach-All.ps1
+│
+├── SSAS_Detach_Logs
+│   └── DetachResults_*.csv
+│
+└── SSAS_Attach_Logs

@@ -1,0 +1,251 @@
+
+#requires -Version 3.0
+
+$ErrorActionPreference = "Stop"
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+# SSAS server name.
+# For a named instance use: SERVERNAME\INSTANCE
+$ServerName = "localhost"
+
+# AMO SQL Server 2014 (version 120)
+$AmoPath = "$env:ProgramFiles\Microsoft SQL Server\120\SDK\Assemblies\Microsoft.AnalysisServices.dll"
+
+if (-not (Test-Path -LiteralPath $AmoPath)) {
+    $AmoPath = "${env:ProgramFiles(x86)}\Microsoft SQL Server\120\SDK\Assemblies\Microsoft.AnalysisServices.dll"
+}
+
+if (-not (Test-Path -LiteralPath $AmoPath)) {
+    throw "AMO assembly not found: $AmoPath"
+}
+
+Add-Type -Path $AmoPath
+
+# Verify that AMO supports Detach() without a password.
+$DetachMethods = @(
+    [Microsoft.AnalysisServices.Database].GetMethods() |
+        Where-Object {
+            $_.Name -eq "Detach" -and
+            $_.GetParameters().Count -eq 0
+        }
+)
+
+if ($DetachMethods.Count -eq 0) {
+    throw "AMO does not expose Database.Detach() without parameters. No databases were detached."
+}
+
+# ============================================================
+# LOGGING
+# ============================================================
+
+$LogDirectory = Join-Path $PSScriptRoot "SSAS_Detach_Logs"
+
+if (-not (Test-Path -LiteralPath $LogDirectory)) {
+    New-Item -ItemType Directory -Path $LogDirectory | Out-Null
+}
+
+$Timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+
+$LogPath = Join-Path $LogDirectory "Detach_$Timestamp.log"
+$CsvPath = Join-Path $LogDirectory "DetachResults_$Timestamp.csv"
+
+function Write-Log {
+    param(
+        [string]$Message,
+        [string]$Level = "INFO"
+    )
+
+    $Line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [$Level] $Message"
+
+    Write-Host $Line
+    Add-Content -LiteralPath $LogPath -Value $Line
+}
+
+# ============================================================
+# GET DATABASE LIST
+# ============================================================
+
+Write-Log "Connecting to SSAS: $ServerName"
+
+$InitialServer = New-Object Microsoft.AnalysisServices.Server
+
+try {
+    $InitialServer.Connect($ServerName)
+
+    $DatabaseList = @(
+        foreach ($Database in $InitialServer.Databases) {
+
+            $CubeCount = @($Database.Cubes).Count
+
+            if ($CubeCount -gt 0) {
+                [PSCustomObject]@{
+                    DatabaseName = $Database.Name
+                    DatabaseID   = $Database.ID
+                    CubeCount    = $CubeCount
+                }
+            }
+        }
+    )
+}
+finally {
+    if ($InitialServer.Connected) {
+        $InitialServer.Disconnect()
+    }
+}
+
+if ($DatabaseList.Count -eq 0) {
+    Write-Log "No databases containing cubes found. Nothing to detach."
+    return
+}
+
+Write-Log "Databases containing cubes: $($DatabaseList.Count)"
+
+Write-Host ""
+$DatabaseList | Format-Table DatabaseName, DatabaseID, CubeCount -AutoSize
+
+Write-Host ""
+Write-Host "WARNING: All listed databases will be detached."
+Write-Host "No password will be assigned."
+Write-Host "Database files will remain on disk."
+Write-Host ""
+
+$Confirmation = Read-Host "Type DETACH ALL to continue"
+
+if ($Confirmation -cne "DETACH ALL") {
+    Write-Log "Operation cancelled by user."
+    return
+}
+
+# ============================================================
+# DETACH DATABASES
+# ============================================================
+
+$Results = @()
+$Index = 0
+
+foreach ($Item in $DatabaseList) {
+
+    $Index++
+
+    # Initialize all properties in advance.
+    # This avoids the missing-property errors encountered previously.
+    $Result = [PSCustomObject]@{
+        DatabaseName   = $Item.DatabaseName
+        DatabaseID     = $Item.DatabaseID
+        CubeCount      = $Item.CubeCount
+        Detached       = $false
+        DetachStatus   = "PENDING"
+        DetachTimestamp = $null
+        DetachError    = $null
+    }
+
+    Write-Log "=============================================="
+    Write-Log "Database $Index of $($DatabaseList.Count)"
+    Write-Log "Detaching: $($Item.DatabaseName) [$($Item.DatabaseID)]"
+    Write-Log "Cubes: $($Item.CubeCount)"
+
+    $Server = New-Object Microsoft.AnalysisServices.Server
+    $VerifyServer = $null
+
+    try {
+
+        $Server.Connect($ServerName)
+
+        $Database = $Server.Databases |
+            Where-Object {
+                $_.ID -eq $Item.DatabaseID
+            } |
+            Select-Object -First 1
+
+        if ($null -eq $Database) {
+            throw "Database is not attached to SSAS."
+        }
+
+        # Detach WITHOUT password
+        $Database.Detach()
+
+        $Server.Disconnect()
+
+        # Verify using a separate connection
+        $VerifyServer = New-Object Microsoft.AnalysisServices.Server
+        $VerifyServer.Connect($ServerName)
+
+        $StillExists = @(
+            $VerifyServer.Databases |
+                Where-Object {
+                    $_.ID -eq $Item.DatabaseID
+                }
+        ).Count -gt 0
+
+        if ($StillExists) {
+            throw "Database is still visible after Detach."
+        }
+
+        $Result.Detached = $true
+        $Result.DetachStatus = "SUCCESS"
+        $Result.DetachTimestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+
+        Write-Log "DETACH SUCCESS: $($Item.DatabaseID)" "SUCCESS"
+
+    }
+    catch {
+
+        $Result.Detached = $false
+        $Result.DetachStatus = "FAILED"
+        $Result.DetachError = $_.Exception.Message
+        $Result.DetachTimestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+
+        Write-Log "DETACH FAILED: $($Item.DatabaseID) - $($_.Exception.Message)" "ERROR"
+    }
+    finally {
+
+        if ($VerifyServer -and $VerifyServer.Connected) {
+            $VerifyServer.Disconnect()
+        }
+
+        if ($Server -and $Server.Connected) {
+            $Server.Disconnect()
+        }
+    }
+
+    $Results += $Result
+
+    # Save progress after every database
+    $Results |
+        Export-Csv -LiteralPath $CsvPath -NoTypeInformation -Encoding UTF8
+
+    Write-Log "Progress saved: $Index of $($DatabaseList.Count)"
+}
+
+# ============================================================
+# FINAL SUMMARY
+# ============================================================
+
+$SuccessCount = @(
+    $Results | Where-Object { $_.DetachStatus -eq "SUCCESS" }
+).Count
+
+$FailedCount = @(
+    $Results | Where-Object { $_.DetachStatus -eq "FAILED" }
+).Count
+
+Write-Log "=============================================="
+Write-Log "DETACH OPERATION FINISHED"
+Write-Log "Total databases: $($DatabaseList.Count)"
+Write-Log "Successful: $SuccessCount"
+Write-Log "Failed: $FailedCount"
+Write-Log "CSV report: $CsvPath"
+Write-Log "Log file: $LogPath"
+
+Write-Host ""
+$Results | Format-Table DatabaseName, CubeCount, DetachStatus -AutoSize
+
+if ($FailedCount -gt 0) {
+    Write-Host "WARNING: Some databases were not detached." -ForegroundColor Red
+}
+else {
+    Write-Host "ALL DATABASES DETACHED SUCCESSFULLY." -ForegroundColor Green
+}

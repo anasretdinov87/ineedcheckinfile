@@ -1,0 +1,35 @@
+Создаём центральный репозиторий
+cd E:\
+git init --bare MyProject.git
+
+Первый компьютер:
+Сначала проверим состояние:
+git status
+git remote -v
+git branch -a
+
+Если есть незакоммиченные изменения, сохрани их:
+git add .
+git commit -m "Initial synchronization"
+
+Теперь подключаем SSD:
+git remote add usb E:/Git/MyProject.git
+
+Отправляем все ветки:
+git push -u usb --all
+И теги:
+git push usb --tags
+
+
+Второй компьютер:
+
+git clone E:/MyProject.git
+
+Как синхронизировать изменения
+git add .
+git commit -m "Изменения проекта"
+git push usb
+
+На втором:
+
+git pull

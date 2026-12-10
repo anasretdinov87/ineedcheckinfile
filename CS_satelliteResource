@@ -44,3 +44,5 @@ for /D %%D in ("$(TargetDir)*") do (
 dir /AD "$(TargetDir)"
 
 cmd /c "for /D %%D in ("$(TargetDir)*") do @if /I not "%%~nxD"=="ru" rd "%%D""
+
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$root='$(TargetDir)'; Get-ChildItem -LiteralPath $root -Directory | Where-Object { $_.Name -ne 'ru' } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }"

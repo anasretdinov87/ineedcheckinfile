@@ -24,3 +24,5 @@ if /I "$(ConfigurationName)"=="Release" (
 
 
 if /I "$(ConfigurationName)"=="Release" for /D %%D in ("$(TargetDir)*") do if /I not "%%~nxD"=="ru" rd "%%D" 2>nul
+
+if /I "$(ConfigurationName)"=="Release" powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$root='$(TargetDir)'; Get-ChildItem -LiteralPath $root -Directory | Where-Object { $_.Name -ne 'ru' -and @(Get-ChildItem -LiteralPath $_.FullName -Force -Recurse).Count -eq 0 } | Remove-Item -Force"

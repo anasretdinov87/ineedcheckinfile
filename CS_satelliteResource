@@ -21,3 +21,6 @@ if /I "$(ConfigurationName)"=="Release" (
         )
     )
 )
+
+
+if /I "$(ConfigurationName)"=="Release" for /D %%D in ("$(TargetDir)*") do if /I not "%%~nxD"=="ru" rd "%%D" 2>nul

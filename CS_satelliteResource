@@ -1,0 +1,14 @@
+<Target Name="RemoveUnwantedAdomdResources"
+        AfterTargets="Build"
+        Condition="'$(Configuration)' == 'Release'">
+
+    <ItemGroup>
+        <UnwantedAdomdResources
+            Include="$(TargetDir)**\Microsoft.AnalysisServices.AdomdClient.resources.dll"
+            Exclude="$(TargetDir)ru\Microsoft.AnalysisServices.AdomdClient.resources.dll;
+                     $(TargetDir)en\Microsoft.AnalysisServices.AdomdClient.resources.dll" />
+    </ItemGroup>
+
+    <Delete Files="@(UnwantedAdomdResources)" />
+
+</Target>

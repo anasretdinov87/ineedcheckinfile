@@ -42,3 +42,5 @@ for /D %%D in ("$(TargetDir)*") do (
     if /I not "%%~nxD"=="ru" rd "%%D" 2>nul
 )
 dir /AD "$(TargetDir)"
+
+cmd /c "for /D %%D in ("$(TargetDir)*") do @if /I not "%%~nxD"=="ru" rd "%%D""

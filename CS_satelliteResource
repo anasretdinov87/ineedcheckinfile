@@ -46,3 +46,22 @@ dir /AD "$(TargetDir)"
 cmd /c "for /D %%D in ("$(TargetDir)*") do @if /I not "%%~nxD"=="ru" rd "%%D""
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$root='$(TargetDir)'; Get-ChildItem -LiteralPath $root -Directory | Where-Object { $_.Name -ne 'ru' } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }"
+
+setlocal EnableDelayedExpansion
+
+echo ===== BEFORE DELETE =====
+for /D %%D in ("$(TargetDir)*") do (
+    echo DIRECTORY: %%D
+    dir /a /s "%%D"
+)
+
+echo ===== DELETE =====
+for /D %%D in ("$(TargetDir)*") do (
+    if /I not "%%~nxD"=="ru" (
+        rd /s /q "%%D"
+        echo DELETE RESULT: %%D ERRORLEVEL=!ERRORLEVEL!
+    )
+)
+
+echo ===== AFTER DELETE =====
+dir /ad "$(TargetDir)"
